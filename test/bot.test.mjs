@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 
-import { CodexTelegramBot, extractFinalOutputs, resolveSessionCwd } from "../dist/bot.js";
+import { CodexTelegramBot, detectInteractivePrompt, extractFinalOutputs, normalizeTmuxKey, resolveSessionCwd } from "../dist/bot.js";
 import {
   findSessionJsonlByMeta,
   findSessionJsonlBySessionId,
@@ -44,6 +44,48 @@ test("extractFinalOutputs only returns assistant final response_item messages", 
       text: "hello"
     }
   ]);
+});
+
+test("detectInteractivePrompt identifies command confirmation prompts", () => {
+  const detected = detectInteractivePrompt(`
+Would you like to run the following command?
+
+$ rm -f .workflow/_review_tmp.md
+
+› 1. Yes, proceed (y)
+  2. No
+
+Press enter to confirm or esc to cancel
+`);
+
+  assert.ok(detected);
+  assert.match(detected.summary, /command confirmation/i);
+  assert.match(detected.excerpt, /rm -f \.workflow\/_review_tmp\.md/);
+});
+
+test("detectInteractivePrompt identifies MCP approval prompts", () => {
+  const detected = detectInteractivePrompt(`
+Allow the playwright MCP server to run tool "playwright_upload_file"?
+
+filePath: /tmp/model.onnx
+selector: label:nth-of-type(2) input[type='file']
+
+› 1. Allow
+  2. Cancel
+enter to submit | esc to cancel
+`);
+
+  assert.ok(detected);
+  assert.match(detected.summary, /MCP tool approval/i);
+  assert.match(detected.excerpt, /playwright_upload_file/);
+});
+
+test("normalizeTmuxKey maps supported aliases", () => {
+  assert.equal(normalizeTmuxKey("enter"), "Enter");
+  assert.equal(normalizeTmuxKey("esc"), "Escape");
+  assert.equal(normalizeTmuxKey("ctrl-c"), "C-c");
+  assert.equal(normalizeTmuxKey("1"), "1");
+  assert.equal(normalizeTmuxKey("nope nope"), undefined);
 });
 
 test("flushPendingOutputs does not resend the same fingerprint after an ambiguous send failure", async () => {
@@ -143,6 +185,116 @@ test("flushPendingOutputs does not resend the same fingerprint after an ambiguou
 
   await bot["flushPendingOutputs"](true);
   assert.equal(sent.length, 1);
+});
+
+test("pollActiveSessionOutputs emits an interaction prompt only once until it clears", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "c2t-interaction-"));
+  const dataDir = path.join(root, ".data");
+  await mkdir(path.join(dataDir, "logs"), { recursive: true });
+
+  const stateFile = path.join(dataDir, "state.json");
+  await writeFile(
+    stateFile,
+    JSON.stringify({
+      telegramOffset: 0,
+      telegramBots: {
+        "1": {
+          id: "1",
+          token: "primary-token",
+          telegramOffset: 0,
+          username: "primary_bot",
+          firstName: "Primary"
+        }
+      },
+      chats: {
+        "1::1": {
+          activeSession: "test",
+          sessions: {
+            test: {
+              name: "test",
+              tmuxSession: "dummy",
+              cwd: root,
+              logFile: path.join(dataDir, "logs", "dummy.log"),
+              createdAt: "2026-04-04T00:00:00.000Z",
+              transcriptOffset: 0
+            }
+          }
+        }
+      }
+    }),
+    "utf8"
+  );
+
+  const store = new StateStore(stateFile);
+  await store.load();
+
+  const sent = [];
+  let pane = `
+Would you like to run the following command?
+
+$ rm -f .workflow/_review_tmp.md
+
+› 1. Yes, proceed (y)
+Press enter to confirm or esc to cancel
+`;
+
+  const bot = new CodexTelegramBot(
+    {
+      telegramBotToken: "test",
+      codexCommand: "codex",
+      dataDir,
+      logsDir: path.join(dataDir, "logs"),
+      stateFile,
+      telegramPollTimeoutSeconds: 1,
+      outputPollIntervalMs: 1,
+      outputFlushIntervalMs: 1,
+      outputChunkSize: 3200
+    },
+    store,
+    {
+      async verifyEnvironment() {},
+      async createSession() {},
+      async killSession() {},
+      async sendText() {},
+      async sendKey() {},
+      async capturePane() { return pane; },
+      async sessionExists() { return true; }
+    },
+    () => ({
+      async getUpdates() { return []; },
+      async sendMessage(chatId, text) { sent.push({ chatId, text }); },
+      async setMyCommands() {},
+      async getMe() { return { id: 1, is_bot: true, first_name: "Primary", username: "primary_bot" }; }
+    })
+  );
+
+  await bot["ensureRuntimeBot"](store.getTelegramBot("1"));
+
+  await bot["pollActiveSessionOutputs"]();
+  await bot["flushPendingOutputs"](true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /waiting for command confirmation/i);
+
+  await bot["pollActiveSessionOutputs"]();
+  await bot["flushPendingOutputs"](true);
+  assert.equal(sent.length, 1);
+
+  pane = "";
+  await bot["pollActiveSessionOutputs"]();
+  await bot["flushPendingOutputs"](true);
+  assert.equal(sent.length, 1);
+
+  pane = `
+Would you like to run the following command?
+
+$ rm -f .workflow/_review_tmp.md
+
+› 1. Yes, proceed (y)
+Press enter to confirm or esc to cancel
+`;
+  await bot["pollActiveSessionOutputs"]();
+  await bot["flushPendingOutputs"](true);
+  assert.equal(sent.length, 2);
 });
 
 test("resolveSessionCwd validates directory paths", async () => {
@@ -473,6 +625,86 @@ test("addBot registers a new Telegram bot token and stores independent offset", 
   assert.equal(registered.token, "secondary-token");
   assert.equal(registered.telegramOffset, 0);
   assert.match(messages[0].text, /Registered bot: @secondary_bot/);
+});
+
+test("sendActiveKey sends a raw tmux key to the active session", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "c2t-key-"));
+  const dataDir = path.join(root, ".data");
+  await mkdir(path.join(dataDir, "logs"), { recursive: true });
+
+  const stateFile = path.join(dataDir, "state.json");
+  await writeFile(
+    stateFile,
+    JSON.stringify({
+      telegramOffset: 0,
+      telegramBots: {
+        "1": {
+          id: "1",
+          token: "primary-token",
+          telegramOffset: 0,
+          username: "primary_bot",
+          firstName: "Primary"
+        }
+      },
+      chats: {
+        "1::1": {
+          activeSession: "demo",
+          sessions: {
+            demo: {
+              name: "demo",
+              tmuxSession: "tmux-demo",
+              cwd: root,
+              logFile: path.join(dataDir, "logs", "demo.log"),
+              createdAt: "2026-04-08T00:00:00.000Z",
+              transcriptOffset: 0
+            }
+          }
+        }
+      }
+    }),
+    "utf8"
+  );
+
+  const store = new StateStore(stateFile);
+  await store.load();
+
+  const sent = [];
+  const pressed = [];
+  const bot = new CodexTelegramBot(
+    {
+      telegramBotToken: "primary-token",
+      codexCommand: "codex",
+      dataDir,
+      logsDir: path.join(dataDir, "logs"),
+      stateFile,
+      telegramPollTimeoutSeconds: 1,
+      outputPollIntervalMs: 1,
+      outputFlushIntervalMs: 1,
+      outputChunkSize: 3200
+    },
+    store,
+    {
+      async verifyEnvironment() {},
+      async createSession() {},
+      async killSession() {},
+      async sendText() {},
+      async sendKey(tmuxSession, key) { pressed.push({ tmuxSession, key }); },
+      async capturePane() { return ""; },
+      async sessionExists() { return true; }
+    },
+    () => ({
+      async sendMessage(chatId, text) { sent.push({ chatId, text }); },
+      async setMyCommands() {},
+      async getUpdates() { return []; },
+      async getMe() { return { id: 1, is_bot: true, first_name: "Primary", username: "primary_bot" }; }
+    })
+  );
+
+  await bot["ensureRuntimeBot"](store.getTelegramBot("1"));
+  await bot["sendActiveKey"]("1", 1, "enter");
+
+  assert.deepEqual(pressed, [{ tmuxSession: "tmux-demo", key: "Enter" }]);
+  assert.match(sent[0].text, /sent key: Enter/);
 });
 
 test("resumeSession creates tmux session bound to an existing codex session transcript", async () => {

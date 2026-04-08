@@ -30,8 +30,12 @@
   - 重复绑定拒绝
   - stale tmux session 清理
   - 多 bot 隔离
+- 增加交互提示检测：
+  - 自动识别 active session 中常见的 Codex 命令确认
+  - 自动识别 MCP 工具审批提示
+- 增加 `/screen` 与 `/key`，允许从 Telegram 查看当前 tmux pane 并发送原始按键。
 - 完成 PM2 常驻配置，新增 `ecosystem.config.cjs`。
 - 主程序已切换为 `pm2` 托管，业务 Codex session 仍由 `tmux` 托管。
 - 当前验证结果：
   - `npm run check` 通过
-  - `npm test` 通过，17 个测试通过
+  - `npm test` 通过，22 个测试通过

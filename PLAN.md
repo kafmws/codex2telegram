@@ -18,6 +18,8 @@
 - `/new [name] [path]`
 - `/resume <name> <codex_session_id_or_thread_name> [path]`
 - `/list`
+- `/screen [lines]`
+- `/key <...>`
 - `/use <name>`
 - `/end [name]`
 - `/active`
@@ -39,6 +41,7 @@
 - 从 `~/.codex/session_index.jsonl` 解析 thread name -> UUID
 - 仅转发 assistant 最终答案
 - 对重复的最终答案做 fingerprint 去重
+- 检测 active session 的常见交互确认提示，并回传 Telegram
 
 ### 状态与隔离
 

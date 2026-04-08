@@ -15,6 +15,8 @@
   - 多个受管 session 绑定同一 transcript 文件
 - 普通文本会稳定转发到当前激活 session。
 - 程序从 `~/.codex/sessions/**/*.jsonl` 读取最终回复，并避免重复转发。
+- 会自动检测当前 active session 是否卡在确认/审批交互上。
+- 支持查看当前 tmux pane，并向 active session 发送原始按键。
 
 ## 命令
 
@@ -22,6 +24,8 @@
 - `/new [name] [path]` 创建并切换到新 session
 - `/resume <name> <codex_session_id_or_thread_name> [path]` 连接已有 Codex session
 - `/list` 查看当前 chat 下的受管 session
+- `/screen [lines]` 查看当前激活 session 的 tmux pane
+- `/key <enter|esc|tab|up|down|left|right|ctrl-c|char>` 向当前激活 session 发送一个原始按键
 - `/use <name>` 切换当前激活 session
 - `/end [name]` 结束一个受管 session，默认结束当前激活 session
 - `/active` 查看当前激活 session
@@ -53,6 +57,11 @@
   - `payload.role === "assistant"`
   - `payload.phase === "final_answer"`
 - 通过 fingerprint 去重，避免同一条 assistant 最终回复重复发到 Telegram
+- 同时轮询 active session 的 tmux pane
+- 如果检测到交互确认，例如：
+  - `Would you like to run the following command?`
+  - `Allow the ... to run tool ...`
+  会主动发送提示到 Telegram，避免 session 无响应但实际卡在确认框
 
 ### 解析已有 Codex session
 
@@ -156,3 +165,4 @@ pm2 stop codex2telegram
 - Telegram 侧回复仍然是轮询式，通常有秒级延迟。
 - `/resume` 需要目标 Codex session 已经存在并且本机可从 `~/.codex/session_index.jsonl` 或 transcript 中解析到。
 - 受管 session 的创建和连接由本程序负责，但不尝试管理所有历史非受管 tmux session。
+- 目前只对常见确认/审批提示做模式检测；更复杂的 TUI 交互仍可能需要手动查看 `/screen`。

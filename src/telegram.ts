@@ -67,6 +67,8 @@ export class TelegramClient {
         { command: "resume", description: "create tmux session from codex resume" },
         { command: "addbot", description: "register another Telegram bot token" },
         { command: "bots", description: "list registered Telegram bots" },
+        { command: "screen", description: "show active session tmux pane" },
+        { command: "key", description: "send one raw key to active session" },
         { command: "list", description: "list sessions" },
         { command: "use", description: "switch active session" },
         { command: "end", description: "end one session" },

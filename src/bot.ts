@@ -43,6 +43,12 @@ interface ParsedOutput {
   text: string;
 }
 
+interface DetectedInteraction {
+  fingerprint: string;
+  summary: string;
+  excerpt: string;
+}
+
 interface TelegramClientLike {
   getUpdates(offset: number, timeoutSeconds: number): Promise<TelegramUpdate[]>;
   sendMessage(chatId: number, text: string, replyToMessageId?: number): Promise<void>;
@@ -59,6 +65,10 @@ interface ResumeSessionRequest {
   name?: string;
   codexSessionId?: string;
   cwd?: string;
+}
+
+interface ScreenRequest {
+  lines: number;
 }
 
 function sanitizeSessionName(input: string): string {
@@ -130,6 +140,65 @@ function parseResumeSessionArgument(argument: string): ResumeSessionRequest {
   return request;
 }
 
+function parseScreenArgument(argument: string): ScreenRequest {
+  const trimmed = argument.trim();
+  if (!trimmed) {
+    return { lines: 60 };
+  }
+
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return { lines: 60 };
+  }
+
+  return { lines: Math.max(10, Math.min(parsed, 160)) };
+}
+
+export function normalizeTmuxKey(argument: string): string | undefined {
+  const trimmed = argument.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  const lower = trimmed.toLowerCase();
+  const aliases: Record<string, string> = {
+    enter: "Enter",
+    return: "Enter",
+    esc: "Escape",
+    escape: "Escape",
+    tab: "Tab",
+    space: "Space",
+    up: "Up",
+    down: "Down",
+    left: "Left",
+    right: "Right",
+    backspace: "BSpace",
+    ctrlc: "C-c",
+    "ctrl-c": "C-c",
+    "^c": "C-c",
+    ctrld: "C-d",
+    "ctrl-d": "C-d",
+    "^d": "C-d",
+    ctrll: "C-l",
+    "ctrl-l": "C-l",
+    "^l": "C-l"
+  };
+
+  if (aliases[lower]) {
+    return aliases[lower];
+  }
+
+  if (trimmed.length === 1) {
+    return trimmed;
+  }
+
+  if (/^[CMS]-.$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  return undefined;
+}
+
 function escapeTelegramText(text: string): string {
   return text.replace(/\u0000/g, "").trim();
 }
@@ -153,6 +222,74 @@ function splitMessage(text: string, maxChunkSize: number): string[] {
   }
 
   return chunks.filter(Boolean);
+}
+
+function lastPaneLines(pane: string, lines: number): string {
+  return pane
+    .replace(/\r/g, "")
+    .split("\n")
+    .slice(-lines)
+    .join("\n")
+    .trim();
+}
+
+function buildInteractionExcerpt(lines: string[], startIndex: number): string {
+  const excerpt: string[] = [];
+
+  for (let index = startIndex; index < lines.length && excerpt.length < 12; index += 1) {
+    const current = lines[index]?.trimEnd() ?? "";
+    if (!current && excerpt.length === 0) {
+      continue;
+    }
+
+    excerpt.push(current);
+
+    if (/Press enter to confirm|enter to submit \| esc to cancel/i.test(current)) {
+      break;
+    }
+  }
+
+  return excerpt.join("\n").trim();
+}
+
+export function detectInteractivePrompt(pane: string): DetectedInteraction | undefined {
+  const lines = pane.replace(/\r/g, "").split("\n");
+  const patterns: Array<{
+    start: RegExp;
+    summary: string;
+    guidance: string;
+  }> = [
+    {
+      start: /Would you like to run the following command\?/i,
+      summary: "Codex is waiting for command confirmation.",
+      guidance: "Send `1`-`4` as plain text to choose an option, or use `/key enter` / `/key esc`."
+    },
+    {
+      start: /Allow the .* to run tool/i,
+      summary: "Codex is waiting for MCP tool approval.",
+      guidance: "Send `1`-`4` as plain text to choose an option, or use `/key enter` / `/key esc`."
+    }
+  ];
+
+  for (const pattern of patterns) {
+    const startIndex = lines.findIndex((line) => pattern.start.test(line));
+    if (startIndex < 0) {
+      continue;
+    }
+
+    const excerpt = buildInteractionExcerpt(lines, startIndex);
+    if (!excerpt) {
+      continue;
+    }
+
+    return {
+      fingerprint: `interaction:${pattern.summary}:${excerpt.replace(/\s+/g, " ").trim()}`,
+      summary: pattern.summary,
+      excerpt: `${excerpt}\n\n${pattern.guidance}\nUse \`/screen\` to inspect the current pane.`
+    };
+  }
+
+  return undefined;
 }
 
 function formatSessionSummary(name: string, session: SessionState, isActive: boolean): string {
@@ -448,6 +585,12 @@ export class CodexTelegramBot {
       case "/bots":
         await this.listBots(botId, message.chat.id);
         return;
+      case "/screen":
+        await this.showActiveScreen(botId, message.chat.id, argument);
+        return;
+      case "/key":
+        await this.sendActiveKey(botId, message.chat.id, argument);
+        return;
       case "/list":
         await this.listSessions(botId, message.chat.id);
         return;
@@ -472,9 +615,11 @@ export class CodexTelegramBot {
       [
         "Commands:",
         "/new [name] [path] - create and switch to a new Codex session",
-        "/resume <name> <codex_session_id> [path] - create tmux session from codex resume",
+        "/resume <name> <codex_session_id_or_thread_name> [path] - create tmux session from codex resume",
         "/addbot <token> - register another Telegram bot token",
         "/bots - list registered Telegram bots",
+        "/screen [lines] - show the current tmux pane for the active session",
+        "/key <enter|esc|tab|up|down|left|right|ctrl-c|char> - send one raw key to the active session",
         "/list - list chat sessions",
         "/use <name> - switch active session",
         "/end [name] - end one session, default is active",
@@ -510,6 +655,16 @@ export class CodexTelegramBot {
 
     const lines = bots.map((item) => `- ${item.username ? `@${item.username}` : item.firstName || item.id} (${item.id})`);
     await this.sendMessageViaBot(botId, chatId, ["Registered bots:", ...lines].join("\n"));
+  }
+
+  private getActiveSessionOrReply(botId: string, chatId: number): SessionState | undefined {
+    const chat = this.stateStore.getChat(botId, chatId);
+    const sessionName = chat.activeSession;
+    if (!sessionName) {
+      return undefined;
+    }
+
+    return chat.sessions[sessionName];
   }
 
   private async resumeSession(botId: string, chatId: number, argument: string): Promise<void> {
@@ -722,7 +877,69 @@ export class CodexTelegramBot {
 
     const session = chat.sessions[chat.activeSession];
     const transcript = session?.transcriptFile ? "bound" : "pending";
-    await this.sendMessageViaBot(botId, chatId, `Active session: ${chat.activeSession} (${transcript})\nPath: ${session?.cwd ?? "-"}`);
+    const interaction = session ? await this.readSessionInteraction(session) : [];
+    const suffix = interaction[0] ? `\nInteractive: ${interaction[0].text.split("\n", 1)[0]}` : "";
+    await this.sendMessageViaBot(botId, chatId, `Active session: ${chat.activeSession} (${transcript})\nPath: ${session?.cwd ?? "-"}${suffix}`);
+  }
+
+  private async showActiveScreen(botId: string, chatId: number, argument: string): Promise<void> {
+    const chat = this.stateStore.getChat(botId, chatId);
+    if (!chat.activeSession) {
+      await this.sendMessageViaBot(botId, chatId, "No active session. Use /new to create one.");
+      return;
+    }
+
+    const session = chat.sessions[chat.activeSession];
+    if (!session) {
+      await this.sendMessageViaBot(botId, chatId, `Active session is missing from state: ${chat.activeSession}`);
+      return;
+    }
+
+    if (!(await this.tmux.sessionExists(session.tmuxSession))) {
+      await this.sendMessageViaBot(botId, chatId, `tmux session is gone: ${session.name}`);
+      return;
+    }
+
+    const request = parseScreenArgument(argument);
+    const pane = await this.tmux.capturePane(session.tmuxSession, request.lines);
+    const content = lastPaneLines(pane, request.lines);
+    if (!content) {
+      await this.sendMessageViaBot(botId, chatId, `[${session.name}] pane is empty.`);
+      return;
+    }
+
+    const chunks = splitMessage(`[${session.name}] screen\n${content}`, this.config.outputChunkSize);
+    for (const chunk of chunks) {
+      await this.sendMessageViaBot(botId, chatId, chunk);
+    }
+  }
+
+  private async sendActiveKey(botId: string, chatId: number, argument: string): Promise<void> {
+    const chat = this.stateStore.getChat(botId, chatId);
+    if (!chat.activeSession) {
+      await this.sendMessageViaBot(botId, chatId, "No active session. Use /new to create one.");
+      return;
+    }
+
+    const session = chat.sessions[chat.activeSession];
+    if (!session) {
+      await this.sendMessageViaBot(botId, chatId, `Active session is missing from state: ${chat.activeSession}`);
+      return;
+    }
+
+    if (!(await this.tmux.sessionExists(session.tmuxSession))) {
+      await this.sendMessageViaBot(botId, chatId, `tmux session is gone: ${session.name}`);
+      return;
+    }
+
+    const key = normalizeTmuxKey(argument);
+    if (!key) {
+      await this.sendMessageViaBot(botId, chatId, "Usage: /key <enter|esc|tab|up|down|left|right|ctrl-c|char>");
+      return;
+    }
+
+    await this.tmux.sendKey(session.tmuxSession, key);
+    await this.sendMessageViaBot(botId, chatId, `[${session.name}] sent key: ${key}`);
   }
 
   private async forwardPrompt(botId: string, message: TelegramMessage, text: string): Promise<void> {
@@ -803,7 +1020,17 @@ export class CodexTelegramBot {
         continue;
       }
 
-      const nextOutputs = await this.readSessionDelta(session);
+      const interactionFingerprintBefore = session.lastInteractionFingerprint;
+      const interactionForwardedBefore = session.lastInteractionForwardedFingerprint;
+      const transcriptOutputs = await this.readSessionDelta(session);
+      const interactionOutputs = await this.readSessionInteraction(session);
+      const nextOutputs = [...transcriptOutputs, ...interactionOutputs];
+      if (
+        session.lastInteractionFingerprint !== interactionFingerprintBefore ||
+        session.lastInteractionForwardedFingerprint !== interactionForwardedBefore
+      ) {
+        changed = true;
+      }
       if (nextOutputs.length === 0) {
         continue;
       }
@@ -828,6 +1055,38 @@ export class CodexTelegramBot {
 
     if (changed) {
       await this.stateStore.save();
+    }
+  }
+
+  private async readSessionInteraction(session: SessionState): Promise<ParsedOutput[]> {
+    try {
+      const pane = await this.tmux.capturePane(session.tmuxSession, 120);
+      const detected = detectInteractivePrompt(pane);
+      if (!detected) {
+        if (session.lastInteractionFingerprint) {
+          delete session.lastInteractionFingerprint;
+        }
+        if (session.lastInteractionForwardedFingerprint) {
+          delete session.lastInteractionForwardedFingerprint;
+        }
+        return [];
+      }
+
+      if (session.lastInteractionFingerprint === detected.fingerprint) {
+        return [];
+      }
+
+      session.lastInteractionFingerprint = detected.fingerprint;
+      return [{
+        fingerprint: detected.fingerprint,
+        text: `${detected.summary}\n${detected.excerpt}`
+      }];
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException;
+      if (err.code === "ENOENT") {
+        return [];
+      }
+      throw error;
     }
   }
 
@@ -915,7 +1174,8 @@ export class CodexTelegramBot {
       const replyBotId = this.getReplyBotId(session);
 
       for (const output of pending.outputs) {
-        if (session?.lastForwardedFingerprint === output.fingerprint) {
+        const isInteraction = output.fingerprint.startsWith("interaction:");
+        if (isInteraction ? session?.lastInteractionForwardedFingerprint === output.fingerprint : session?.lastForwardedFingerprint === output.fingerprint) {
           continue;
         }
 
@@ -925,7 +1185,11 @@ export class CodexTelegramBot {
         if (session) {
           // Telegram send can fail after the server already accepted the message.
           // Record the attempt fingerprint to avoid blind duplicate replays.
-          session.lastForwardedFingerprint = output.fingerprint;
+          if (isInteraction) {
+            session.lastInteractionForwardedFingerprint = output.fingerprint;
+          } else {
+            session.lastForwardedFingerprint = output.fingerprint;
+          }
         }
 
         try {

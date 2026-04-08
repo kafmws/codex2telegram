@@ -19,6 +19,8 @@ export interface SessionState {
   transcriptOffset: number;
   lastDeliveredFingerprint?: string;
   lastForwardedFingerprint?: string;
+  lastInteractionFingerprint?: string;
+  lastInteractionForwardedFingerprint?: string;
   replyBotId?: string;
 }
 
@@ -94,6 +96,14 @@ function normalizeSessionState(value: Partial<SessionState> | undefined): Sessio
 
   if (typeof value.lastForwardedFingerprint === "string" && value.lastForwardedFingerprint) {
     session.lastForwardedFingerprint = value.lastForwardedFingerprint;
+  }
+
+  if (typeof value.lastInteractionFingerprint === "string" && value.lastInteractionFingerprint) {
+    session.lastInteractionFingerprint = value.lastInteractionFingerprint;
+  }
+
+  if (typeof value.lastInteractionForwardedFingerprint === "string" && value.lastInteractionForwardedFingerprint) {
+    session.lastInteractionForwardedFingerprint = value.lastInteractionForwardedFingerprint;
   }
 
   if (typeof value.replyBotId === "string" && value.replyBotId) {

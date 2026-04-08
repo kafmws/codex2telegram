@@ -94,8 +94,13 @@ export class TmuxManager {
     await runTmux(["send-keys", "-t", `${tmuxSession}:0.0`, "Enter"]);
   }
 
-  public async capturePane(tmuxSession: string): Promise<string> {
-    return runTmux(["capture-pane", "-p", "-S", "-200", "-t", `${tmuxSession}:0.0`]);
+  public async sendKey(tmuxSession: string, key: string): Promise<void> {
+    await runTmux(["send-keys", "-t", `${tmuxSession}:0.0`, key]);
+  }
+
+  public async capturePane(tmuxSession: string, lines = 200): Promise<string> {
+    const start = Number.isFinite(lines) ? -Math.max(1, Math.min(Math.trunc(lines), 2_000)) : -200;
+    return runTmux(["capture-pane", "-p", "-S", String(start), "-t", `${tmuxSession}:0.0`]);
   }
 
   public async sessionExists(tmuxSession: string): Promise<boolean> {
